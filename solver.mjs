@@ -592,6 +592,359 @@ export function beliefPropagate(puzzle, options = {}) {
 }
 
 
+function suffixPossibleTable(comp, maxLen) {
+  const S = comp.states;
+  const table = Array.from({ length: maxLen + 1 }, () => new Uint8Array(S));
+  table[0][comp.accept] = 1;
+  for (let len = 1; len <= maxLen; len++) {
+    for (let s = 0; s < S; s++) {
+      const t0 = comp.trans0[s];
+      const t1 = comp.trans1[s];
+      table[len][s] = (t0 >= 0 && table[len - 1][t0]) || (t1 >= 0 && table[len - 1][t1]) ? 1 : 0;
+    }
+  }
+  return table;
+}
+
+export function automatonWeightedBackwardLine(line, comp, scratch, fillW, emptyW) {
+  const n = line.length;
+  const S = comp.states;
+  const size = (n + 1) * S;
+  const b = scratch.b;
+  b.fill(0, 0, size);
+  b[n * S + comp.accept] = 1;
+  for (let pos = n - 1; pos >= 0; pos--) {
+    const fixed = line[pos];
+    const can0 = fixed !== FILLED && emptyW[pos] > 0;
+    const can1 = fixed !== EMPTY && fillW[pos] > 0;
+    const a = pos * S;
+    const z = (pos + 1) * S;
+    const w0 = emptyW[pos];
+    const w1 = fillW[pos];
+    for (let s = 0; s < S; s++) {
+      let sum = 0;
+      if (can0) {
+        const t = comp.trans0[s];
+        if (t >= 0) sum += w0 * b[z + t];
+      }
+      if (can1) {
+        const t = comp.trans1[s];
+        if (t >= 0) sum += w1 * b[z + t];
+      }
+      b[a + s] = sum;
+    }
+  }
+  return b;
+}
+
+function sampleWeightedWithBackward(line, comp, b, fillW, emptyW, rng, out) {
+  const n = line.length;
+  const S = comp.states;
+  if (b[comp.start] === 0) return null;
+  let state = comp.start;
+  for (let pos = 0; pos < n; pos++) {
+    const fixed = line[pos];
+    let c0 = 0;
+    let c1 = 0;
+    let t0 = -1;
+    let t1 = -1;
+    if (fixed !== FILLED) {
+      t0 = comp.trans0[state];
+      if (t0 >= 0) c0 = emptyW[pos] * b[(pos + 1) * S + t0];
+    }
+    if (fixed !== EMPTY) {
+      t1 = comp.trans1[state];
+      if (t1 >= 0) c1 = fillW[pos] * b[(pos + 1) * S + t1];
+    }
+    const total = c0 + c1;
+    if (total === 0) return null;
+    const useEmpty = c0 > 0 && (c1 === 0 || rng() * total < c0);
+    if (useEmpty) {
+      out[pos] = EMPTY;
+      state = t0;
+    } else {
+      out[pos] = FILLED;
+      state = t1;
+    }
+  }
+  return state === comp.accept ? out : null;
+}
+
+export function solveConstructiveWeighted(puzzle, belief, options = {}) {
+  const attempts = options.attempts ?? 1000;
+  const rng = makeRng(options.seed ?? 1);
+  const { width: W, height: H } = puzzle;
+  const rowAutos = puzzle.rows.map(compileAutomaton);
+  const colAutos = puzzle.cols.map(compileAutomaton);
+  let maxRowS = 1;
+  for (const a of rowAutos) maxRowS = Math.max(maxRowS, a.states);
+  const rowScratch = supportScratch(W, maxRowS);
+  const colPossible = colAutos.map((a) => suffixPossibleTable(a, H));
+  const colStates = new Int16Array(W);
+  const line = new Int8Array(W);
+  const out = new Int8Array(W);
+  const fillW = new Float64Array(W);
+  const emptyW = new Float64Array(W);
+  let bestRow = 0;
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const grid = new Int8Array(W * H);
+    for (let x = 0; x < W; x++) colStates[x] = colAutos[x].start;
+    let failedRow = H;
+    for (let y = 0; y < H; y++) {
+      const remAfter = H - y - 1;
+      let dead = false;
+      for (let x = 0; x < W; x++) {
+        const a = colAutos[x];
+        const s = colStates[x];
+        const t0 = a.trans0[s];
+        const t1 = a.trans1[s];
+        const ok0 = t0 >= 0 && colPossible[x][remAfter][t0];
+        const ok1 = t1 >= 0 && colPossible[x][remAfter][t1];
+        if (ok0 && ok1) line[x] = UNKNOWN;
+        else if (ok0) line[x] = EMPTY;
+        else if (ok1) line[x] = FILLED;
+        else {
+          dead = true;
+          break;
+        }
+        const idx = y * W + x;
+        const p = logistic(clampLogit(belief[idx]));
+        // Max-normalization keeps the DP numerically large without changing arrangement weights.
+        const q = Math.max(p, 1 - p);
+        fillW[x] = p / q;
+        emptyW[x] = (1 - p) / q;
+      }
+      if (dead) {
+        failedRow = y;
+        break;
+      }
+      const b = automatonWeightedBackwardLine(line, rowAutos[y], rowScratch, fillW, emptyW);
+      const bits = sampleWeightedWithBackward(line, rowAutos[y], b, fillW, emptyW, rng, out);
+      if (!bits) {
+        failedRow = y;
+        break;
+      }
+      for (let x = 0; x < W; x++) {
+        const bit = out[x];
+        grid[y * W + x] = bit;
+        colStates[x] = bit === FILLED ? colAutos[x].trans1[colStates[x]] : colAutos[x].trans0[colStates[x]];
+      }
+    }
+    bestRow = Math.max(bestRow, failedRow === H ? H : failedRow);
+    if (failedRow === H) {
+      let ok = true;
+      for (let x = 0; x < W; x++) if (colStates[x] !== colAutos[x].accept) ok = false;
+      if (ok && verifyGrid(puzzle, grid)) return { solved: true, grid, attemptsUsed: attempt + 1, bestRow: H };
+    }
+  }
+  return { solved: false, grid: null, attemptsUsed: attempts, bestRow };
+}
+
+
+// Weighted backward DP, rescaled at every position. Rescaling is safe here because
+// sampling only compares branches at the same position, which share that layer's scale.
+function weightedBackwardRow(line, comp, b, fillW, emptyW) {
+  const n = line.length;
+  const S = comp.states;
+  const size = (n + 1) * S;
+  b.fill(0, 0, size);
+  b[n * S + comp.accept] = 1;
+  for (let pos = n - 1; pos >= 0; pos--) {
+    const fixed = line[pos];
+    const can0 = fixed !== FILLED && emptyW[pos] > 0;
+    const can1 = fixed !== EMPTY && fillW[pos] > 0;
+    const a = pos * S;
+    const z = (pos + 1) * S;
+    const w0 = emptyW[pos];
+    const w1 = fillW[pos];
+    let scale = 0;
+    for (let s = 0; s < S; s++) {
+      let sum = 0;
+      if (can0) {
+        const t = comp.trans0[s];
+        if (t >= 0) sum += w0 * b[z + t];
+      }
+      if (can1) {
+        const t = comp.trans1[s];
+        if (t >= 0) sum += w1 * b[z + t];
+      }
+      b[a + s] = sum;
+      if (sum > scale) scale = sum;
+    }
+    if (scale > 0 && scale !== 1) {
+      const inv = 1 / scale;
+      for (let s = 0; s < S; s++) b[a + s] *= inv;
+    }
+  }
+  return b;
+}
+
+function sampleWeightedRow(line, comp, b, fillW, emptyW, rng, out) {
+  const n = line.length;
+  const S = comp.states;
+  if (b[comp.start] === 0) return null;
+  let state = comp.start;
+  for (let pos = 0; pos < n; pos++) {
+    const fixed = line[pos];
+    let c0 = 0;
+    let c1 = 0;
+    let t0 = -1;
+    let t1 = -1;
+    if (fixed !== FILLED) {
+      t0 = comp.trans0[state];
+      if (t0 >= 0) c0 = emptyW[pos] * b[(pos + 1) * S + t0];
+    }
+    if (fixed !== EMPTY) {
+      t1 = comp.trans1[state];
+      if (t1 >= 0) c1 = fillW[pos] * b[(pos + 1) * S + t1];
+    }
+    const total = c0 + c1;
+    if (total === 0) return null;
+    if (c0 > 0 && (c1 === 0 || rng() * total < c0)) {
+      out[pos] = EMPTY;
+      state = t0;
+    } else {
+      out[pos] = FILLED;
+      state = t1;
+    }
+  }
+  return state === comp.accept ? out : null;
+}
+
+export function solveRowDfs(puzzle, belief, options = {}) {
+  const { width: W, height: H } = puzzle;
+  const budget = options.budget ?? (W * H >= 2600 ? 2500 : 1000);
+  const rowTries = options.rowTries ?? 24;
+  const rng = makeRng(options.seed ?? 1);
+  const scaleBelief = options.beliefScale ?? 1;
+  const rowAutos = puzzle.rows.map(compileAutomaton);
+  const colAutos = puzzle.cols.map(compileAutomaton);
+  let maxRowS = 1;
+  for (const a of rowAutos) maxRowS = Math.max(maxRowS, a.states);
+  const backs = Array.from({ length: H }, () => new Float64Array((W + 1) * maxRowS));
+  const colPossible = colAutos.map((a) => suffixPossibleTable(a, H));
+  const states = Array.from({ length: H + 1 }, () => new Int16Array(W));
+  for (let x = 0; x < W; x++) states[0][x] = colAutos[x].start;
+  const lines = Array.from({ length: H }, () => new Int8Array(W));
+  const out = new Int8Array(W);
+  const fillW = Array.from({ length: H }, () => new Float64Array(W));
+  const emptyW = Array.from({ length: H }, () => new Float64Array(W));
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const p = logistic(clampLogit(belief[y * W + x] * scaleBelief));
+      const q = Math.max(p, 1 - p);
+      fillW[y][x] = p / q;
+      emptyW[y][x] = (1 - p) / q;
+    }
+  }
+  const grid = new Int8Array(W * H);
+  let nodes = 0;
+  let maxDepth = 0;
+  let solved = false;
+
+  function search(y) {
+    if (nodes >= budget) return false;
+    maxDepth = Math.max(maxDepth, y);
+    if (y === H) {
+      for (let x = 0; x < W; x++) if (states[y][x] !== colAutos[x].accept) return false;
+      return true;
+    }
+    const st = states[y];
+    const line = lines[y];
+    const remAfter = H - y - 1;
+    for (let x = 0; x < W; x++) {
+      const a = colAutos[x];
+      const s = st[x];
+      const t0 = a.trans0[s];
+      const t1 = a.trans1[s];
+      const ok0 = t0 >= 0 && colPossible[x][remAfter][t0];
+      const ok1 = t1 >= 0 && colPossible[x][remAfter][t1];
+      if (ok0 && ok1) line[x] = UNKNOWN;
+      else if (ok0) line[x] = EMPTY;
+      else if (ok1) line[x] = FILLED;
+      else return false;
+    }
+    const b = backs[y];
+    weightedBackwardRow(line, rowAutos[y], b, fillW[y], emptyW[y]);
+    if (b[rowAutos[y].start] === 0) return false;
+    const seen = new Set();
+    let samples = 0;
+    while (samples < rowTries && nodes < budget) {
+      samples++;
+      const bits = sampleWeightedRow(line, rowAutos[y], b, fillW[y], emptyW[y], rng, out);
+      if (!bits) break;
+      let key = '';
+      for (let x = 0; x < W; x++) key += out[x] === FILLED ? '1' : '0';
+      if (seen.has(key)) continue;
+      seen.add(key);
+      nodes++;
+      const nx = states[y + 1];
+      for (let x = 0; x < W; x++) {
+        grid[y * W + x] = out[x];
+        nx[x] = out[x] === FILLED ? colAutos[x].trans1[st[x]] : colAutos[x].trans0[st[x]];
+      }
+      if (search(y + 1)) return true;
+    }
+    return false;
+  }
+
+  if (search(0) && verifyGrid(puzzle, grid)) solved = true;
+  return { solved, grid: solved ? grid.slice() : null, nodes, maxDepth };
+}
+
+export function transformPuzzleOp(p, op) {
+  if (op === 'T') return { width: p.height, height: p.width, rows: p.cols, cols: p.rows };
+  if (op === 'H') return { width: p.width, height: p.height, rows: p.rows.map((c) => c.slice().reverse()), cols: p.cols.slice().reverse() };
+  if (op === 'V') return { width: p.width, height: p.height, rows: p.rows.slice().reverse(), cols: p.cols.map((c) => c.slice().reverse()) };
+  throw new Error('bad op ' + op);
+}
+export function transformGridOp(g, W, H, op) {
+  if (op === 'T') {
+    const out = new g.constructor(H * W);
+    for (let y2 = 0; y2 < W; y2++) for (let x2 = 0; x2 < H; x2++) out[y2 * H + x2] = g[x2 * W + y2];
+    return out;
+  }
+  if (op === 'H') {
+    const out = new g.constructor(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) out[y * W + x] = g[y * W + (W - 1 - x)];
+    return out;
+  }
+  if (op === 'V') {
+    const out = new g.constructor(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) out[y * W + x] = g[(H - 1 - y) * W + x];
+    return out;
+  }
+  throw new Error('bad op ' + op);
+}
+export function transformPuzzle(p, ops) {
+  let q = p;
+  for (const op of ops) q = transformPuzzleOp(q, op);
+  return q;
+}
+export function transformData(g, W, H, ops) {
+  let out = g, width = W, height = H;
+  for (const op of ops) {
+    const next = transformGridOp(out, width, height, op);
+    out = next;
+    if (op === 'T') [width, height] = [height, width];
+  }
+  return out;
+}
+export function invertData(g, W, H, ops) {
+  let out = g, width = W, height = H;
+  for (let z = ops.length - 1; z >= 0; z--) {
+    const op = ops[z];
+    out = transformGridOp(out, width, height, op);
+    if (op === 'T') [width, height] = [height, width];
+  }
+  return out;
+}
+export const ORIENTATIONS = [
+  [], ['V'], ['H'], ['H','V'],
+  ['T'], ['T','V'], ['T','H'], ['T','H','V'],
+];
+
 export function solveSmart(puzzle, options = {}) {
   const bp = beliefPropagate(puzzle, {
     iterations: options.bpIterations ?? 50,
@@ -600,8 +953,36 @@ export function solveSmart(puzzle, options = {}) {
   const guide = new Int8Array(puzzle.width * puzzle.height);
   for (let i = 0; i < guide.length; i++) guide[i] = bp.belief[i] > 0 ? FILLED : EMPTY;
   if (verifyGrid(puzzle, guide)) return { solved: true, grid: guide, method: 'bp' };
+
   const area = puzzle.width * puzzle.height;
-  const defaultLimit = area < 1000 ? 2500 : area < 2600 ? 7000 : 12000;
+  const cons = solveConstructiveWeighted(puzzle, bp.belief, {
+    attempts: options.constructiveAttempts ?? (area < 1000 ? 150 : area < 2600 ? 500 : 1500),
+    seed: options.constructiveSeed ?? 1,
+  });
+  if (cons.solved) return { solved: true, grid: cons.grid, method: 'bp+constructive', nodes: cons.attemptsUsed };
+
+  let rowNodes = 0;
+  const rowBudget = options.rowBudget ?? (area < 1000 ? 300 : area < 2600 ? 700 : 1500);
+  for (let oi = 0; oi < ORIENTATIONS.length; oi++) {
+    const ops = ORIENTATIONS[oi];
+    const q = transformPuzzle(puzzle, ops);
+    const b = transformData(bp.belief, puzzle.width, puzzle.height, ops);
+    const rr = solveRowDfs(q, b, {
+      budget: rowBudget,
+      rowTries: options.rowTries ?? 24,
+      seed: (options.rowSeed ?? 1) + oi * 100000,
+      beliefScale: 1,
+    });
+    rowNodes += rr.nodes;
+    if (rr.solved) {
+      const grid = invertData(rr.grid, q.width, q.height, ops);
+      if (verifyGrid(puzzle, grid)) {
+        return { solved: true, grid, method: 'bp+rowdfs', nodes: rowNodes, orientation: ops.join('') || 'O' };
+      }
+    }
+  }
+
+  const defaultLimit = area < 1000 ? 2500 : 5000;
   const exact = solveExact(puzzle, {
     nodeLimit: options.nodeLimit ?? defaultLimit,
     guide,
@@ -609,6 +990,5 @@ export function solveSmart(puzzle, options = {}) {
     beliefMode: 'confident',
   });
   if (exact.solved) return { solved: true, grid: exact.grid, method: 'bp+exact', nodes: exact.nodes };
-  return { solved: false, grid: guide, method: 'bp-best', nodes: exact.nodes };
+  return { solved: false, grid: guide, method: 'bp-best', nodes: exact.nodes, rowNodes };
 }
-
